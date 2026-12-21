@@ -1,2 +1,0 @@
-# SLOP
-Slop language

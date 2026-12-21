@@ -1,0 +1,112 @@
+// Логика приложения «Список дел».
+use "storage.slop"
+
+fn save(path: &str, tasks: &Vec<Task>) {
+    match save_tasks(path, tasks) {
+        Ok(x) => {}
+        Err(e) => print("не удалось сохранить: {e}"),
+    }
+}
+
+fn show(tasks: &Vec<Task>) {
+    if tasks.len() == 0 {
+        print("(список пуст)")
+        return
+    }
+    var i = 0
+    for t in tasks {
+        i += 1
+        let mark = if t.done { "[x]" } else { "[ ]" }
+        print("{i:>2}. {mark} {t.text}")
+    }
+}
+
+fn help() {
+    print("команды: add <текст> | list | done <№> | undo <№> | del <№> | clear | help | quit")
+}
+
+// "3" -> Some(2) (номер в списке -> позиция), иначе None
+fn parse_index(s: &str, count: int) -> Option<int> {
+    match s.parse_int() {
+        Ok(n) => if n >= 1 && n <= count { Some(n - 1) } else { None },
+        Err(e) => None,
+    }
+}
+
+fn set_done(tasks: &mut Vec<Task>, arg: &str, value: bool, path: &str) {
+    match parse_index(arg, tasks.len()) {
+        Some(i) => {
+            tasks[i].done = value
+            save(path, tasks)
+            print("ok")
+        }
+        None => print("нет такой задачи (смотри номера в list)"),
+    }
+}
+
+fn delete_task(tasks: &mut Vec<Task>, arg: &str, path: &str) {
+    match parse_index(arg, tasks.len()) {
+        Some(i) => {
+            tasks.remove(i)
+            save(path, tasks)
+            print("удалено")
+        }
+        None => print("нет такой задачи (смотри номера в list)"),
+    }
+}
+
+fn clear_done(tasks: &mut Vec<Task>, path: &str) {
+    var removed = 0
+    var i = tasks.len() - 1
+    while i >= 0 {
+        if tasks[i].done {
+            tasks.remove(i)
+            removed += 1
+        }
+        i -= 1
+    }
+    save(path, tasks)
+    print("убрано выполненных: {removed}")
+}
+
+fn app_run(path: str) {
+    var tasks = load_tasks(&path)
+    print("Список дел (файл: {path}), задач: {tasks.len()}")
+    help()
+    loop {
+        write("> ")
+        let line = match read_line() {
+            Some(l) => l.trim(),
+            None => "quit",
+        }
+        if line == "" { continue }
+        let parts = line.split(" ")
+        let cmd = parts[0].clone()
+        var arg = ""
+        if parts.len() > 1 {
+            arg = line.slice(cmd.len() + 1, line.len())
+        }
+        match cmd {
+            "add" => {
+                if arg == "" {
+                    print("нужен текст: add купить хлеб")
+                } else {
+                    tasks.push(Task { text: arg.clone(), done: false })
+                    save(&path, &tasks)
+                    print("добавлено: {arg}")
+                }
+            }
+            "list" => show(&tasks),
+            "done" => set_done(&mut tasks, &arg, true, &path),
+            "undo" => set_done(&mut tasks, &arg, false, &path),
+            "del" => delete_task(&mut tasks, &arg, &path),
+            "clear" => clear_done(&mut tasks, &path),
+            "help" => help(),
+            "quit" | "exit" => {
+                print("пока!")
+                break
+            }
+            _ => print("не понимаю: {cmd} (help — справка)"),
+        }
+    }
+}

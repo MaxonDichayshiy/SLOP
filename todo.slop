@@ -1,0 +1,10 @@
+// Приложение «Список дел».
+// Запуск:  python3 slop.py run examples/todo/todo.slop            (файл todo.txt)
+//          python3 slop.py run examples/todo/todo.slop мои.txt   (свой файл)
+use "lib/app.slop"
+
+fn main() {
+    let a = args()
+    let path = if a.len() > 0 { a[0].clone() } else { "todo.txt" }
+    app_run(path)
+}

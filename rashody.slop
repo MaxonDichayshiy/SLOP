@@ -1,0 +1,313 @@
+#!/usr/bin/env slop
+// rashody — учёт расходов в терминале (программа на языке Slopchik).
+//
+//   rashody add 350 еда обед в столовой     добавить трату
+//   rashody list [N]                          последние N записей (по умолчанию 10)
+//   rashody today                             траты за сегодня
+//   rashody report [ГГГГ-ММ]                  отчёт за месяц (по умолчанию текущий)
+//   rashody del НОМЕР                         удалить запись (номер из list)
+//
+// Данные лежат в обычном текстовом файле ~/.rashody.txt (можно задать свой:
+// RASHODY_FILE=/путь/файл rashody ...). Одна запись на строку: время|копейки|категория|заметка
+
+struct Entry { ts: int, amount: int, cat: str, note: str }
+struct Date { y: int, m: int, d: int }
+struct Row { name: str, sum: int, n: int }
+
+fn data_path() -> str {
+    match env_var("RASHODY_FILE") {
+        Some(p) => p,
+        None => match env_var("HOME") {
+            Some(h) => "{h}/.rashody.txt",
+            None => "rashody.txt",
+        },
+    }
+}
+
+// ---------- даты (считаем сами: дни с 1970 года -> год, месяц, день) ----------
+fn civil(days: int) -> Date {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let adj = if m <= 2 { 1 } else { 0 }
+    Date { y: yoe + era * 400 + adj, m: m, d: d }
+}
+
+fn two(n: int) -> str { if n < 10 { "0{n}" } else { "{n}" } }
+
+fn month_key(ts: int) -> str {
+    let dt = civil(ts / 86400)
+    "{dt.y}-{two(dt.m)}"
+}
+
+fn day_key(ts: int) -> str {
+    let dt = civil(ts / 86400)
+    "{dt.y}-{two(dt.m)}-{two(dt.d)}"
+}
+
+fn stamp(ts: int) -> str {
+    let dt = civil(ts / 86400)
+    let s = ts % 86400
+    "{dt.y}-{two(dt.m)}-{two(dt.d)} {two(s / 3600)}:{two(s % 3600 / 60)}"
+}
+
+fn days_in_month(y: int, m: int) -> int {
+    if m == 2 {
+        if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+// "2026-12" -> Some(Date), иначе None
+fn parse_month(s: &str) -> Option<Date> {
+    if s.len() != 7 || s.slice(4, 5) != "-" { return None }
+    let y = match s.slice(0, 4).parse_int() { Ok(v) => v, Err(e) => { return None } }
+    let m = match s.slice(5, 7).parse_int() { Ok(v) => v, Err(e) => { return None } }
+    if m < 1 || m > 12 { return None }
+    Some(Date { y: y, m: m, d: 1 })
+}
+
+// сколько дней учитывать в «среднем в день»: текущий месяц — прошедшие, иначе весь месяц
+fn days_elapsed(dt: &Date, now: &Date) -> int {
+    if dt.y == now.y && dt.m == now.m { now.d } else { days_in_month(dt.y, dt.m) }
+}
+
+// ---------- деньги ----------
+fn group(n: int) -> str {
+    let digits = n.to_string().chars()
+    let len = digits.len()
+    var out = ""
+    var i = 0
+    while i < len {
+        if i > 0 && (len - i) % 3 == 0 { out += " " }
+        out += digits[i].clone()
+        i += 1
+    }
+    out
+}
+
+fn money(k: int) -> str { "{group(k / 100)}.{two(k % 100)} ₽" }
+
+// "350" или "350,50" -> копейки
+fn parse_amount(s: &str) -> Option<int> {
+    match s.replace(",", ".").parse_float() {
+        Ok(x) => if x > 0.0 && x < 1000000000.0 { Some((x * 100.0).round() as int) } else { None },
+        Err(e) => None,
+    }
+}
+
+fn bar(percent: int) -> str { "█".repeat(percent / 5) }
+
+// ---------- файл ----------
+fn load(path: &str) -> Vec<Entry> {
+    var list: Vec<Entry> = Vec.new()
+    match read_file(path) {
+        Ok(text) => {
+            for line in text.lines() {
+                let p = line.split("|")
+                if p.len() < 4 { continue }
+                match p[0].parse_int() {
+                    Ok(ts) => match p[1].parse_int() {
+                        Ok(a) => list.push(Entry { ts: ts, amount: a, cat: p[2].clone(), note: p[3].clone() }),
+                        Err(e) => {}
+                    },
+                    Err(e) => {}
+                }
+            }
+        }
+        Err(e) => {}
+    }
+    list
+}
+
+fn save(path: &str, list: &Vec<Entry>) -> bool {
+    var out = ""
+    for e in list {
+        out += "{e.ts}|{e.amount}|{e.cat}|{e.note}\n"
+    }
+    match write_file(path, out) {
+        Ok(x) => true,
+        Err(msg) => {
+            print("Не удалось сохранить: {msg}")
+            false
+        }
+    }
+}
+
+// ---------- команды ----------
+fn help() {
+    print("rashody — учёт расходов\n")
+    print("  rashody add СУММА КАТЕГОРИЯ [заметка]   добавить трату, например: rashody add 350 еда обед")
+    print("  rashody list [N]                         последние N записей (по умолчанию 10)")
+    print("  rashody today                            траты за сегодня")
+    print("  rashody report [ГГГГ-ММ]                 отчёт за месяц (по умолчанию текущий)")
+    print("  rashody del НОМЕР                        удалить запись (номер из list)")
+    print("\nДанные: {data_path()}")
+}
+
+fn cmd_add(path: &str, a: &Vec<str>) {
+    if a.len() < 3 {
+        print("Использование: rashody add СУММА КАТЕГОРИЯ [заметка]")
+        exit(2)
+    }
+    let amount = match parse_amount(&a[1]) {
+        Some(x) => x,
+        None => {
+            print("Сумма должна быть числом больше нуля, а не «{a[1]}»")
+            exit(2)
+        }
+    }
+    let cat = a[2].to_lower()
+    var note = ""
+    var i = 3
+    while i < a.len() {
+        if i > 3 { note += " " }
+        note += a[i].clone()
+        i += 1
+    }
+    note = note.replace("|", "/")
+    let line = "{local_now()}|{amount}|{cat}|{note}\n"
+    let tail = if note == "" { "" } else { " (" + note + ")" }
+    match append_file(path, line) {
+        Ok(x) => print("✓ {money(amount)} — {cat}{tail}"),
+        Err(msg) => {
+            print("Не удалось записать: {msg}")
+            exit(1)
+        }
+    }
+}
+
+fn cmd_list(list: &Vec<Entry>, n: int) {
+    if list.len() == 0 {
+        print("Записей пока нет. Добавь первую: rashody add 350 еда обед")
+        return
+    }
+    var i = list.len() - n
+    if i < 0 { i = 0 }
+    while i < list.len() {
+        print("{i + 1:>4}  {stamp(list[i].ts)}  {money(list[i].amount):>14}  {list[i].cat:<12} {list[i].note}")
+        i += 1
+    }
+}
+
+fn cmd_today(list: &Vec<Entry>) {
+    let key = day_key(local_now())
+    var total = 0
+    var count = 0
+    for e in list {
+        if day_key(e.ts) == key {
+            total += e.amount
+            count += 1
+            print("  {stamp(e.ts)}  {money(e.amount):>14}  {e.cat:<12} {e.note}")
+        }
+    }
+    print("Сегодня ({key}): {money(total)}, записей: {count}")
+}
+
+fn cmd_del(path: &str, list: &mut Vec<Entry>, arg: &str) {
+    match arg.parse_int() {
+        Ok(n) => if n >= 1 && n <= list.len() {
+            let gone = list.remove(n - 1)
+            if save(path, list) {
+                print("Удалено: {money(gone.amount)} {gone.cat} {gone.note}")
+            }
+        } else {
+            print("Нет записи №{n}")
+        },
+        Err(e) => print("Нужен номер записи из команды list"),
+    }
+}
+
+fn cmd_report(list: &Vec<Entry>, month: &str, days: int) {
+    var sel = list.filter(|e| month_key(e.ts) == month)
+    if sel.len() == 0 {
+        print("За {month} расходов нет.")
+        return
+    }
+    let total = sel.map(|e| e.amount).sum()
+    var sums: Map<str, int> = Map.new()
+    var counts: Map<str, int> = Map.new()
+    for e in &sel {
+        let s = match sums.get(&e.cat) { Some(v) => v, None => 0 }
+        let c = match counts.get(&e.cat) { Some(v) => v, None => 0 }
+        sums.insert(e.cat.clone(), s + e.amount)
+        counts.insert(e.cat.clone(), c + 1)
+    }
+    var rows: Vec<Row> = Vec.new()
+    for name in sums.keys() {
+        let s = match sums.get(&name) { Some(v) => v, None => 0 }
+        let c = match counts.get(&name) { Some(v) => v, None => 0 }
+        rows.push(Row { name: name.clone(), sum: s, n: c })
+    }
+    rows.sort_by_key(|r| -r.sum)
+    let line = "━".repeat(46)
+    print("Расходы за {month}")
+    print(line)
+    print("Всего:      {money(total)}  (записей: {sel.len()})")
+    print("В среднем:  {money(total / days)} в день (дней: {days})")
+    print("\nПо категориям:")
+    for r in &rows {
+        let pct = r.sum * 100 / total
+        print("  {r.name:<14} {money(r.sum):>15} {pct:>4}%  {bar(pct)}")
+    }
+    sel.sort_by_key(|e| -e.amount)
+    print("\nКрупнейшие траты:")
+    var k = 0
+    while k < 3 && k < sel.len() {
+        print("  {money(sel[k].amount):>14}  {sel[k].cat:<12} {sel[k].note}  [{day_key(sel[k].ts)}]")
+        k += 1
+    }
+}
+
+fn main() {
+    let a = args()
+    if a.len() == 0 {
+        help()
+        return
+    }
+    let path = data_path()
+    let cmd = a[0].to_lower()
+    var list = load(&path)
+    match cmd {
+        "add" | "a" => cmd_add(&path, &a),
+        "list" | "ls" | "l" => {
+            var n = 10
+            if a.len() > 1 { n = a[1].parse_int().unwrap_or(10) }
+            cmd_list(&list, n)
+        }
+        "today" | "t" => cmd_today(&list),
+        "report" | "r" => {
+            let now = civil(local_now() / 86400)
+            var month = month_key(local_now())
+            if a.len() > 1 { month = a[1].clone() }
+            match parse_month(&month) {
+                Some(dt) => cmd_report(&list, &month, days_elapsed(&dt, &now)),
+                None => {
+                    print("Месяц нужен в формате ГГГГ-ММ, например 2026-12")
+                    exit(2)
+                }
+            }
+        }
+        "del" | "rm" => {
+            if a.len() < 2 {
+                print("Использование: rashody del НОМЕР")
+                exit(2)
+            }
+            cmd_del(&path, &mut list, &a[1])
+        }
+        "help" | "h" | "-h" | "--help" => help(),
+        _ => {
+            print("Неизвестная команда: {cmd}\n")
+            help()
+            exit(2)
+        }
+    }
+}
